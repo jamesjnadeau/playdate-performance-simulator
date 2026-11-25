@@ -120,7 +120,7 @@ fn lua_type(name: &str) -> u32 {
     panic!("{name} not in enum LuaType");
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 15] = [
     "c_echo_int",
     "c_echo_str",
     "c_types",
@@ -133,6 +133,9 @@ const NAMES: [&str; 12] = [
     "c_misc",
     "c_start",
     "c_short",
+    "c_push_n",
+    "c_push_big",
+    "c_register",
 ];
 
 #[test]
@@ -182,6 +185,68 @@ fn oversized_string_is_an_error_naming_the_size() {
         e.contains("getArgString/getArgBytes") && e.contains("131072"),
         "{e}"
     );
+}
+
+/// Largest string `getArgString` accepts: the scratch ring rounds
+/// `len + 1 + 8` up to a multiple of 8 and it must fit in 0x18000 bytes.
+const MAX_ARG_STRING: usize = 0x18000 - 9;
+
+#[test]
+fn string_just_under_the_scratch_limit_round_trips() {
+    let Some(mut g) = load() else { return };
+    let s = vec![b'y'; MAX_ARG_STRING];
+    let mut want = s.clone();
+    want.push(b'!');
+    assert_eq!(
+        call(&mut g, "c_echo_str", vec![LuaValue::Str(s)]).unwrap(),
+        [LuaValue::Str(want)]
+    );
+}
+
+#[test]
+fn string_just_over_the_scratch_limit_is_an_error() {
+    let Some(mut g) = load() else { return };
+    // Fits the raw buffer but not once the ring rounding is counted.
+    for len in [MAX_ARG_STRING + 1, MAX_ARG_STRING + 8] {
+        let e = call(&mut g, "c_echo_str", vec![LuaValue::Str(vec![b'y'; len])])
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            e.contains("getArgString/getArgBytes") && e.contains("does not fit"),
+            "{len}: {e}"
+        );
+    }
+}
+
+#[test]
+fn pushing_too_many_values_stops_the_game() {
+    let Some(mut g) = load() else { return };
+    let e = call(&mut g, "c_push_n", vec![LuaValue::Int(257)]).unwrap_err();
+    assert!(e.contains("256 values") && e.contains("pd->lua->push"), "{e}");
+    let Some(mut g) = load() else { return };
+    assert!(call(&mut g, "c_push_n", vec![LuaValue::Int(256)]).is_ok());
+}
+
+#[test]
+fn pushing_too_many_bytes_stops_the_game() {
+    let Some(mut g) = load() else { return };
+    let mib = LuaValue::Int(1 << 20);
+    let e = call(&mut g, "c_push_big", vec![mib.clone(), LuaValue::Int(17)]).unwrap_err();
+    assert!(e.contains("16 MiB") && e.contains("pd->lua->push"), "{e}");
+    let Some(mut g) = load() else { return };
+    assert!(call(&mut g, "c_push_big", vec![mib, LuaValue::Int(16)]).is_ok());
+}
+
+#[test]
+fn too_many_registrations_or_a_long_name_stops_the_game() {
+    let Some(mut g) = load() else { return };
+    let e = call(&mut g, "c_register", vec![LuaValue::Int(5000), LuaValue::Int(4)]).unwrap_err();
+    assert!(e.contains("4096") && e.contains("addFunction"), "{e}");
+    let Some(mut g) = load() else { return };
+    let e = call(&mut g, "c_register", vec![LuaValue::Int(1), LuaValue::Int(300)]).unwrap_err();
+    assert!(e.contains("256") && e.contains("addFunction"), "{e}");
+    let Some(mut g) = load() else { return };
+    assert!(call(&mut g, "c_register", vec![LuaValue::Int(10), LuaValue::Int(255)]).is_ok());
 }
 
 #[test]

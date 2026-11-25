@@ -15,7 +15,7 @@ alias pdsim=$PWD/target/release/pdsim
 The SDK is optional for Lua games: without it, `import "CoreLibs/..."`
 loads small stand-ins (`crates/pdsim-lua/lua/corelibs/`) whose costs are
 less accurate and which lack some functions, and text uses a fallback font.
-Set it whenever you have it. C games need it (the simulator reads
+Set it whenever you have it. C games and hybrid games need it (the simulator reads
 `C_API/pd_api.h` to lay out the API).
 
 ## 2. Point it at the game

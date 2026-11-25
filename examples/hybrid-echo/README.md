@@ -12,3 +12,8 @@ failure cases: `c_bad` (uses `registerClass`, unsupported) and `c_spin`
 (never returns). `Source/main.lua` calls the first four at load and `c_echo_int` every frame
 (storing the result in the Lua global `echo_result`). The C side also keeps
 4 KB allocated for the whole run.
+
+Cap tests: `c_push_n(n)` pushes `n` ints, `c_push_big(size, count)` pushes
+`count` strings of `size` bytes, and `c_register(count, namelen)` registers
+`count` functions with a `namelen`-letter name; the simulator stops the game
+when these pass its limits.

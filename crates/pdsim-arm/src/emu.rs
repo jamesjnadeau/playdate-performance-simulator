@@ -108,7 +108,6 @@ pub struct ArmState {
 /// the block's address and size, before it runs.
 pub type BlockProbe = Box<dyn FnMut(&mut dyn Cpu<ArmState>, u32, u32)>;
 
-/// Deepest shadow call stack kept; each distinct stack is interned in full.
 /// `PDSystemEvent` values sent at startup.
 const EVENT_INIT: u32 = 0;
 const EVENT_INIT_LUA: u32 = 1;
@@ -117,6 +116,7 @@ const EVENT_INIT_LUA: u32 = 1;
 /// C code itself. A placeholder: not measured on a device yet.
 pub const LUA_TO_C_CALL_CYCLES: f64 = 200.0;
 
+/// Deepest shadow call stack kept; each distinct stack is interned in full.
 const MAX_STACK_DEPTH: usize = 128;
 
 impl ArmState {
@@ -706,7 +706,7 @@ impl ArmGame {
             }
         } else if g.st.update_cb.is_none() {
             return Err(GameError(
-                "the game did not call setUpdateCallback during kEventInit (Lua+C hybrid games are not supported)".into(),
+                "the game did not call setUpdateCallback during kEventInit. If this is the C half of a Lua+C game, run the folder that holds main.lua and pdex.elf (or pass --lua-only/--c-only to choose a side).".into(),
             ));
         }
         Ok(g)

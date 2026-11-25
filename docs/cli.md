@@ -44,7 +44,7 @@ Games run from source: PNG images and `.fnt` fonts, not a compiled `.pdx`.
 | `--screenshot FILE` | none | Save the last frame as a 400×240 PNG. |
 | `--calibration FILE` | built-in (`calibration/rev-a.json`) | Calibration profile, e.g. your own `rev-b.json`, or `calibration/default.json` for the unfitted estimates. |
 | `--data-dir DIR` | `$TMPDIR/pdsim-data/<game>` | Where the game's saved data lives (`playdate.datastore`, `playdate.file` writes). Reads look here first, then in the game folder. |
-| `--sdk DIR` | `$PLAYDATE_SDK_PATH` | Playdate SDK, for CoreLibs, the system font and (C games) `pd_api.h`. |
+| `--sdk DIR` | `$PLAYDATE_SDK_PATH` | Playdate SDK, for CoreLibs, the system font and (C and hybrid games) `pd_api.h`. |
 | `--cpu unicorn\|thumb` | `unicorn` if built in, else `thumb` | CPU emulator for C games. `thumb` is the pure-Rust interpreter and needs a build with `--features thumb`, and `unicorn` needs `--features unicorn` (an alias for the default `c-games`); both give byte-identical reports. Asking for a backend this build lacks prints `pdsim: this build has no <name> CPU (rebuild with --features <name>)` and exits 2. |
 | `--lua-only` | off | For a folder with both `main.lua` and `pdex.elf`: run only the Lua side. The C functions are not registered, so calls to them fail as in a plain Lua run. |
 | `--c-only` | off | For a folder with both files: run only the C side and ignore `main.lua`. The two flags exclude each other. |
@@ -140,7 +140,7 @@ spent inside an API call (`[graphics.fillRect]`, `[sprite.update]`). `[gc]`
 is garbage collection; `(toplevel)` is code outside any function.
 In a hybrid game, C functions called from Lua appear as rows nested under the
 calling Lua function (`onInput Game/menu.lua:86;respondToString` in the folded
-stacks), with the `pd->lua` calls they make as `[lua.getArgString]`-style
+stacks), with a `[lua->C call]` leaf for the placeholder per-call overhead and the `pd->lua` calls they make as `[lua.getArgString]`-style
 leaves. A function called through a value the C code returned with
 `pd->lua->pushFunction` has no Lua prefix. Exit codes are the same as for
 other games. Cycles convert to ms at the profile's CPU clock (168 MHz by default:

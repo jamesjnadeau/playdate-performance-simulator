@@ -132,6 +132,51 @@ static int c_short(lua_State* L)
 	return 3;
 }
 
+// c_push_n(n) pushes n ints and returns 0 (a cap test: too many values)
+static int c_push_n(lua_State* L)
+{
+	(void)L;
+	int n = pd->lua->getArgInt(1);
+	for (int i = 0; i < n; i++) {
+		pd->lua->pushInt(i);
+	}
+	return 0;
+}
+
+// c_push_big(size, count) pushes `count` byte strings of `size` bytes each
+// (a cap test: too many total bytes)
+static int c_push_big(lua_State* L)
+{
+	(void)L;
+	int size = pd->lua->getArgInt(1);
+	int count = pd->lua->getArgInt(2);
+	char* buf = malloc(size);
+	memset(buf, 'x', size);
+	for (int i = 0; i < count; i++) {
+		pd->lua->pushBytes(buf, size);
+	}
+	free(buf);
+	return 0;
+}
+
+// c_register(count, namelen) calls addFunction `count` times with a name of
+// `namelen` letters (a cap test: registrations made after load)
+static int c_register(lua_State* L)
+{
+	(void)L;
+	int count = pd->lua->getArgInt(1);
+	int namelen = pd->lua->getArgInt(2);
+	char* name = malloc(namelen + 1);
+	memset(name, 'r', namelen);
+	name[namelen] = 0;
+	const char* err = NULL;
+	for (int i = 0; i < count; i++) {
+		pd->lua->addFunction(c_echo_int, name, &err);
+	}
+	free(name);
+	return 0;
+}
+
 int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg)
 {
 	(void)arg;
@@ -154,6 +199,9 @@ int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg)
 		pd->lua->addFunction(c_misc, "c_misc", &err);
 		pd->lua->addFunction(c_start, "c_start", &err);
 		pd->lua->addFunction(c_short, "c_short", &err);
+		pd->lua->addFunction(c_push_n, "c_push_n", &err);
+		pd->lua->addFunction(c_push_big, "c_push_big", &err);
+		pd->lua->addFunction(c_register, "c_register", &err);
 	}
 	return 0;
 }

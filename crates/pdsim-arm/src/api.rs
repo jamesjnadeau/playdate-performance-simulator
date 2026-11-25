@@ -1204,6 +1204,18 @@ const LUA_TYPE_FLOAT: u32 = 3;
 const LUA_TYPE_STRING: u32 = 4;
 const LUA_TYPE_FUNCTION: u32 = 6;
 
+/// Most values one native Lua function may push (`lua_rets`); a hostile or
+/// looping ELF could otherwise grow host memory without bound.
+const MAX_LUA_RET_VALUES: usize = 256;
+/// Most string bytes one native Lua function may push in total (16 MiB, the
+/// per-string cap of `pushBytes`/`pushString`).
+const MAX_LUA_RET_BYTES: u64 = 1 << 24;
+/// Most functions a game may register with `addFunction` (`lua_registered`
+/// is only drained after load, so runtime calls would pile up).
+const MAX_LUA_REGISTERED: usize = 4096;
+/// Longest function name `addFunction` accepts, in bytes.
+const MAX_LUA_NAME_LEN: usize = 256;
+
 /// The `pd->lua` subset: argument getters and result pushers for native
 /// functions of a Lua game. Every other member of `struct playdate_lua`
 /// (the names come from the SDK headers) stops the game.
@@ -1223,10 +1235,29 @@ fn lua(cpu: &mut dyn Cpu<ArmState>, st: &mut ArmState, name: &str, a: &[Arg]) ->
             .cloned()
             .unwrap_or(LuaValue::Nil)
     };
+    if member.starts_with("push") && st.lua_rets.len() >= MAX_LUA_RET_VALUES {
+        st.error = Some(format!(
+            "pd->lua->{member}: a native function may push at most {MAX_LUA_RET_VALUES} values"
+        ));
+        return Some(Ret::None);
+    }
     let mut bytes = 0u64;
     let ret = match member {
         "addFunction" => {
             let (f, n) = (ru(a, 0), cpu.cstr(ru(a, 1)));
+            if st.lua_registered.len() >= MAX_LUA_REGISTERED {
+                st.error = Some(format!(
+                    "pd->lua->addFunction: more than {MAX_LUA_REGISTERED} functions registered"
+                ));
+                return Some(Ret::I(0));
+            }
+            if n.len() > MAX_LUA_NAME_LEN {
+                st.error = Some(format!(
+                    "pd->lua->addFunction: a {} byte function name is longer than the {MAX_LUA_NAME_LEN} byte limit",
+                    n.len()
+                ));
+                return Some(Ret::I(0));
+            }
             st.lua_registered.push((n, f));
             cpu.w32(ru(a, 2), 0);
             Ret::I(1)
@@ -1271,7 +1302,8 @@ fn lua(cpu: &mut dyn Cpu<ArmState>, st: &mut ArmState, name: &str, a: &[Arg]) ->
                 return Some(Ret::I(0));
             };
             let limit = API_SIZE - (SCRATCH_ADDR - API_BASE);
-            if s.len() as u64 + 1 > limit as u64 {
+            // `ArmState::scratch` rounds `len + 8` up to a multiple of 8.
+            if (s.len() as u64 + 1 + 8).div_ceil(8) * 8 > limit as u64 {
                 st.error = Some(format!(
                     "pd->lua->getArgString/getArgBytes: a {} byte string does not fit the simulator's {limit} byte buffer",
                     s.len()
@@ -1309,9 +1341,35 @@ fn lua(cpu: &mut dyn Cpu<ArmState>, st: &mut ArmState, name: &str, a: &[Arg]) ->
             let b = if member == "pushBytes" {
                 cpu.bytes(p, ru(a, 1).min(1 << 24) as usize)
             } else {
-                c_bytes(cpu, p)
+                match c_bytes(cpu, p) {
+                    Some(b) => b,
+                    None => {
+                        st.error = Some(format!(
+                            "pd->lua->{member}: string at {p:#x} runs to the end of the address space"
+                        ));
+                        return Some(Ret::None);
+                    }
+                }
             };
             bytes = b.len() as u64;
+            let held: u64 = st
+                .lua_rets
+                .iter()
+                .map(|v| {
+                    if let LuaValue::Str(s) = v {
+                        s.len() as u64
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            if held + bytes > MAX_LUA_RET_BYTES {
+                st.error = Some(format!(
+                    "pd->lua->{member}: a native function may push at most {} MiB of strings",
+                    MAX_LUA_RET_BYTES >> 20
+                ));
+                return Some(Ret::None);
+            }
             st.lua_rets.push(LuaValue::Str(b));
             Ret::None
         }
@@ -1333,7 +1391,8 @@ fn lua(cpu: &mut dyn Cpu<ArmState>, st: &mut ArmState, name: &str, a: &[Arg]) ->
 }
 
 /// The bytes of the NUL-terminated string at `p` (not lossy, unlike `cstr`).
-fn c_bytes(cpu: &dyn Cpu<ArmState>, p: u32) -> Vec<u8> {
+/// `None` when the string would run past the top of the address space.
+fn c_bytes(cpu: &dyn Cpu<ArmState>, p: u32) -> Option<Vec<u8>> {
     let mut out = vec![];
     let mut at = p;
     while at != 0 && out.len() < (1 << 24) {
@@ -1348,12 +1407,12 @@ fn c_bytes(cpu: &dyn Cpu<ArmState>, p: u32) -> Vec<u8> {
                 break;
             }
             None => {
-                at += chunk.len() as u32;
+                at = at.checked_add(chunk.len() as u32)?;
                 out.extend_from_slice(&chunk);
             }
         }
     }
-    out
+    Some(out)
 }
 
 fn pdsim_device_epoch() -> f64 {

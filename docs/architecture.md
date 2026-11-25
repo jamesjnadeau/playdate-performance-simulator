@@ -101,12 +101,14 @@ A hybrid game is `main.lua` plus a `pdex.elf` in the same folder
   the argument list and calls `ArmGame::call_lua_function`, which runs the C
   function in the emulator; the pushed results become the Lua return values.
 - **Costs.** The C function's own cycles go to `Category::C`. Each call also
-  charges a flat 200 cycles (`LUA_TO_C_CALL_CYCLES`, `Category::C`), and each
-  `pd->lua` call a flat `Category::Other` charge. Both are unmeasured
-  placeholders ([accuracy](accuracy.md)).
+  charges a placeholder 200 cycles (`LUA_TO_C_CALL_CYCLES`, `Category::C`),
+  shown as a `[lua->C call]` leaf in the profile, and each `pd->lua` call a
+  placeholder default API cost in `Category::Other` (a byte count passed to
+  the generic API cost formula). Both are unmeasured
+  ([accuracy](accuracy.md)).
 - **Profile nesting.** The Lua call stack at the call is the prefix of the C
   stack, so C functions show up under the calling Lua function
-  (`onInput menu.lua:86;respondToString`). A function reached through a
+  (`onInput Game/menu.lua:86;respondToString`). A function reached through a
   value from `pd->lua->pushFunction` runs without the Lua prefix.
 
 ### Not supported yet
