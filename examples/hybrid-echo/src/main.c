@@ -121,10 +121,12 @@ static int c_start(lua_State* L)
 	return 0;
 }
 
-static int noop_update(void* ud)
+// c_short() pushes one value but claims to return three
+static int c_short(lua_State* L)
 {
-	(void)ud;
-	return 0;
+	(void)L;
+	pd->lua->pushInt(1);
+	return 3;
 }
 
 int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg)
@@ -132,9 +134,6 @@ int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg)
 	(void)arg;
 	if (event == kEventInit) {
 		pd = playdate;
-		// Lua games ignore this; it keeps loaders that insist on a C update
-		// callback working.
-		pd->system->setUpdateCallback(noop_update, pd);
 	}
 	if (event == kEventInitLua) {
 		const char* err = NULL;
@@ -149,6 +148,7 @@ int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg)
 		pd->lua->addFunction(c_float, "c_float", &err);
 		pd->lua->addFunction(c_misc, "c_misc", &err);
 		pd->lua->addFunction(c_start, "c_start", &err);
+		pd->lua->addFunction(c_short, "c_short", &err);
 	}
 	return 0;
 }

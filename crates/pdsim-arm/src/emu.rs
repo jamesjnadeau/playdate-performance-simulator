@@ -71,7 +71,7 @@ pub struct ArmState {
     stack_keys: Vec<Vec<u32>>,
     stack_cycles: Vec<f64>,
     pub last_exit: Exit,
-    frame_cycles: f64,
+    pub frame_cycles: f64,
     watchdog: f64,
     pub heap: Heap,
     pub update_cb: Option<(u32, u32)>,
@@ -93,6 +93,8 @@ pub struct ArmState {
     pub lua_registered: Vec<(String, u32)>,
     /// Set by the loader for a Lua game: `pd->lua` is then simulated.
     pub hybrid: bool,
+    /// The calling Lua stack during `call_lua_function`: C rows nest under it.
+    pub profile_prefix: Vec<String>,
     pub profile: bool,
     pub button_cb: Option<(u32, u32)>,
     /// Instructions per class not yet reported as features.
@@ -107,6 +109,14 @@ pub struct ArmState {
 pub type BlockProbe = Box<dyn FnMut(&mut dyn Cpu<ArmState>, u32, u32)>;
 
 /// Deepest shadow call stack kept; each distinct stack is interned in full.
+/// `PDSystemEvent` values sent at startup.
+const EVENT_INIT: u32 = 0;
+const EVENT_INIT_LUA: u32 = 1;
+
+/// Cycles charged (to `Category::C`) for each Lua-to-C call, on top of the
+/// C code itself. A placeholder: not measured on a device yet.
+pub const LUA_TO_C_CALL_CYCLES: f64 = 200.0;
+
 const MAX_STACK_DEPTH: usize = 128;
 
 impl ArmState {
@@ -152,20 +162,21 @@ impl ArmState {
     }
 
     /// Moves per-stack cycles into the device's frame profile.
-    fn flush_profile(&mut self) {
+    fn flush_profile(&mut self, prefix: &[String]) {
         let mut d = self.dev.borrow_mut();
         for (i, c) in self.stack_cycles.iter_mut().enumerate() {
             if *c > 0.0 {
-                let names: Vec<String> = self.stack_keys[i]
+                let names: Vec<String> = prefix
                     .iter()
-                    .map(|s| {
+                    .cloned()
+                    .chain(self.stack_keys[i].iter().map(|s| {
                         self.image
                             .symbols
                             .get(*s as usize)
                             .map_or_else(|| "(unknown)".into(), |x| x.name.clone())
-                    })
+                    }))
                     .collect();
-                if !names.is_empty() {
+                if names.len() > prefix.len() {
                     d.profile.add_stack(&names, c.round() as u64);
                 }
                 *c = 0.0;
@@ -178,7 +189,8 @@ impl ArmState {
         self.sync();
         let c = self.dev.borrow_mut().charge_api(cat, name, work);
         if self.profile && c > 0.0 {
-            let mut st = self.stack_names();
+            let mut st = self.profile_prefix.clone();
+            st.extend(self.stack_names());
             st.push(format!("[{name}]"));
             self.dev.borrow_mut().profile.add_stack(&st, c.round() as u64);
         }
@@ -569,6 +581,31 @@ impl ArmGame {
         profile: bool,
         backend: Backend,
     ) -> Result<ArmGame, GameError> {
+        Self::load_inner(dev, elf_path, sdk, profile, backend, false)
+    }
+
+    /// Loads the C half of a Lua + C game: sends `kEventInit` then
+    /// `kEventInitLua` (where the game registers its functions, see
+    /// [`ArmGame::take_registrations`]). The game needs no update callback;
+    /// one it sets is ignored, because the Lua side drives the frame.
+    pub fn load_hybrid(
+        dev: SharedDevice,
+        elf_path: &Path,
+        sdk: Option<&Path>,
+        profile: bool,
+        backend: Backend,
+    ) -> Result<ArmGame, GameError> {
+        Self::load_inner(dev, elf_path, sdk, profile, backend, true)
+    }
+
+    fn load_inner(
+        dev: SharedDevice,
+        elf_path: &Path,
+        sdk: Option<&Path>,
+        profile: bool,
+        backend: Backend,
+        hybrid: bool,
+    ) -> Result<ArmGame, GameError> {
         let sdk = sdk.ok_or_else(|| {
             GameError("C games need the Playdate SDK (set PLAYDATE_SDK_PATH): the API layout is read from its headers".into())
         })?;
@@ -609,7 +646,8 @@ impl ArmGame {
             lua_args: vec![],
             lua_rets: vec![],
             lua_registered: vec![],
-            hybrid: false,
+            hybrid,
+            profile_prefix: vec![],
             profile,
             button_cb: None,
             class_counts: [0.0; 12],
@@ -649,15 +687,24 @@ impl ArmGame {
         // kEventInit
         let entry = g.st.image.entry;
         let root = g.st.api_root;
-        g.top_call(entry, &[root, 0, 0])?;
+        g.top_call(entry, &[root, EVENT_INIT, 0])?;
+        if hybrid {
+            g.top_call(entry, &[root, EVENT_INIT_LUA, 0])?;
+        }
         g.st.sync();
-        g.st.flush_profile();
+        g.st.flush_profile(&[]);
         {
             let mut d = g.dev.borrow_mut();
             d.profile = Default::default();
             d.ledger.take_frame();
         }
-        if g.st.update_cb.is_none() {
+        if hybrid {
+            if g.st.update_cb.take().is_some() {
+                g.dev
+                    .borrow_mut()
+                    .log_line("[pdsim] setUpdateCallback ignored in hybrid mode");
+            }
+        } else if g.st.update_cb.is_none() {
             return Err(GameError(
                 "the game did not call setUpdateCallback during kEventInit (Lua+C hybrid games are not supported)".into(),
             ));
@@ -692,11 +739,62 @@ impl ArmGame {
         self.st.probe = Some(probe);
     }
 
-    /// Selects hybrid (Lua + C) behavior of `pd->lua`; until `load_hybrid`
-    /// exists, tests set it after `load`.
-    #[doc(hidden)]
-    pub fn set_hybrid(&mut self, hybrid: bool) {
-        self.st.hybrid = hybrid;
+    /// The C functions the game registered with `pd->lua->addFunction`
+    /// (name, address), in registration order; empty after the first call.
+    pub fn take_registrations(&mut self) -> Vec<(String, u32)> {
+        std::mem::take(&mut self.st.lua_registered)
+    }
+
+    /// Calls the registered C function at `addr` for Lua with `args` and
+    /// returns the values it pushed (the last `n` of them, `n` being what
+    /// the function returned). Its cycles go to `Category::C` plus
+    /// [`LUA_TO_C_CALL_CYCLES`]; in the profile they nest under `lua_stack`
+    /// (the calling Lua function, outermost first). An error also stops the
+    /// device.
+    pub fn call_lua_function(
+        &mut self,
+        addr: u32,
+        args: Vec<LuaValue>,
+        lua_stack: &[String],
+    ) -> Result<Vec<LuaValue>, GameError> {
+        self.st.lua_args = args;
+        self.st.lua_rets.clear();
+        self.st.profile_prefix = lua_stack.to_vec();
+        let r = self.top_call(addr, &[]);
+        let st = &mut self.st;
+        st.sync();
+        {
+            let mut d = self.dev.borrow_mut();
+            d.charge(Category::C, LUA_TO_C_CALL_CYCLES);
+            // Lua's end_frame accounts the frame; only the heap is ours.
+            d.c_heap = st.heap.bytes_in_use;
+        }
+        if st.profile {
+            let mut stack = lua_stack.to_vec();
+            stack.push("[lua->C call]".into());
+            self.dev
+                .borrow_mut()
+                .profile
+                .add_stack(&stack, LUA_TO_C_CALL_CYCLES.round() as u64);
+        }
+        st.flush_profile(lua_stack);
+        let out = r.and_then(|n| {
+            let rets = std::mem::take(&mut st.lua_rets);
+            let n = n as usize;
+            if n > rets.len() {
+                return Err(GameError(format!(
+                    "C function returned {n} values but pushed {}",
+                    rets.len()
+                )));
+            }
+            Ok(rets[rets.len() - n..].to_vec())
+        });
+        st.lua_args.clear();
+        st.profile_prefix.clear();
+        if let Err(e) = &out {
+            self.dev.borrow_mut().stopped = Some(e.0.clone());
+        }
+        out
     }
 
     /// Calls a function in the game with integer arguments.
@@ -787,7 +885,7 @@ impl Game for ArmGame {
         }
         let st = &mut self.st;
         st.sync();
-        st.flush_profile();
+        st.flush_profile(&[]);
         let heap = st.heap.bytes_in_use;
         if let Err(e) = r {
             self.dev.borrow_mut().stopped = Some(e.0.clone());

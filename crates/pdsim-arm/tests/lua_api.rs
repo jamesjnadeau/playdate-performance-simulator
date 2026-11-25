@@ -1,66 +1,86 @@
 //! The `pd->lua` subset, driven through `examples/hybrid-echo` (built with
 //! the Playdate SDK when it and `arm-none-eabi-gcc` are available).
 
+use pdsim_arm::emu::LUA_TO_C_CALL_CYCLES;
 use pdsim_arm::{ArmGame, Backend};
+use pdsim_core::Category;
 use pdsim_core::{Calibration, LuaValue};
-use pdsim_device::Device;
+use pdsim_device::{Device, SharedDevice};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 fn build_example() -> Option<(PathBuf, PathBuf)> {
-    static BUILT: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let sdk = Device::sdk_from_env()?;
-            if Command::new("arm-none-eabi-gcc")
-                .arg("--version")
-                .output()
-                .is_err()
-            {
-                eprintln!("arm-none-eabi-gcc not found; skipping");
-                return None;
-            }
-            let ex = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hybrid-echo");
-            let out = Command::new("make")
-                .arg("device_bin")
-                .current_dir(&ex)
-                .env("PLAYDATE_SDK_PATH", &sdk)
-                .output()
-                .ok()?;
-            assert!(
-                out.status.success(),
-                "make failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            Some((ex.join("Source/pdex.elf"), sdk))
-        })
-        .clone()
+    build("hybrid-echo")
 }
 
-/// Loads hybrid-echo (`hybrid` selects the mode) and sends `kEventInitLua`.
-/// `None` when the SDK or the compiler is missing.
-fn load(hybrid: bool) -> Option<(ArmGame, Result<u32, String>)> {
-    let Some((elf, sdk)) = build_example() else {
+/// Builds `examples/<name>`; the ELF and the SDK path.
+fn build(name: &str) -> Option<(PathBuf, PathBuf)> {
+    type Built = Vec<(String, Option<(PathBuf, PathBuf)>)>;
+    static BUILT: Mutex<Built> = Mutex::new(vec![]);
+    let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, r)) = built.iter().find(|(n, _)| n == name) {
+        return r.clone();
+    }
+    let r = (|| {
+        let sdk = Device::sdk_from_env()?;
+        if Command::new("arm-none-eabi-gcc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("arm-none-eabi-gcc not found; skipping");
+            return None;
+        }
+        let ex = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(name);
+        let out = Command::new("make")
+            .arg("device_bin")
+            .current_dir(&ex)
+            .env("PLAYDATE_SDK_PATH", &sdk)
+            .output()
+            .ok()?;
+        assert!(
+            out.status.success(),
+            "make failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some((ex.join("Source/pdex.elf"), sdk))
+    })();
+    built.push((name.to_string(), r.clone()));
+    r
+}
+
+/// The SDK and the built example ELF, or `None` (printing why) to skip.
+fn example() -> Option<(PathBuf, PathBuf)> {
+    let r = build_example();
+    if r.is_none() {
         eprintln!("PLAYDATE_SDK_PATH not set or arm-none-eabi-gcc missing; skipping");
-        return None;
-    };
+    }
+    r
+}
+
+fn device(elf: &Path, sdk: &Path, cal: Calibration) -> SharedDevice {
     let data = std::env::temp_dir().join(format!("pdsim-lua-api-{}", std::process::id()));
     std::fs::create_dir_all(&data).unwrap();
-    let dev = Device::new(
-        Calibration::default_estimates(),
-        elf.parent().unwrap(),
-        &data,
-        Some(sdk.clone()),
-    )
-    .shared();
-    let mut g = ArmGame::load(dev, &elf, Some(&sdk), false, Backend::default()).unwrap();
-    g.set_hybrid(hybrid);
-    let (entry, root) = (g.state().image.entry, g.state().api_root);
-    let r = g.call_function(entry, &[root, 1, 0]).map_err(|e| e.0);
-    Some((g, r))
+    Device::new(cal, elf.parent().unwrap(), &data, Some(sdk.to_path_buf())).shared()
 }
 
+/// Loads hybrid-echo with `load_hybrid`.
+fn load_with(cal: Calibration, profile: bool, backend: Backend) -> Option<(ArmGame, SharedDevice)> {
+    let (elf, sdk) = example()?;
+    let dev = device(&elf, &sdk, cal);
+    let g = ArmGame::load_hybrid(dev.clone(), &elf, Some(&sdk), profile, backend).unwrap();
+    Some((g, dev))
+}
+
+fn load() -> Option<ArmGame> {
+    load_with(Calibration::default_estimates(), false, Backend::default()).map(|l| l.0)
+}
+
+/// The address `c_*` was registered at (the registrations stay in the state
+/// until `take_registrations`).
 fn addr(g: &mut ArmGame, name: &str) -> u32 {
     g.state()
         .lua_registered
@@ -70,13 +90,10 @@ fn addr(g: &mut ArmGame, name: &str) -> u32 {
         .1
 }
 
-/// Calls the registered function `name` with `args`; returns its pushed values.
+/// Calls the registered function `name` with `args` as Lua would.
 fn call(g: &mut ArmGame, name: &str, args: Vec<LuaValue>) -> Result<Vec<LuaValue>, String> {
     let f = addr(g, name);
-    g.state().lua_args = args;
-    g.state().lua_rets.clear();
-    g.call_function(f, &[0]).map_err(|e| e.0)?;
-    Ok(std::mem::take(&mut g.state().lua_rets))
+    g.call_lua_function(f, args, &[]).map_err(|e| e.0)
 }
 
 /// `enum LuaType` from the SDK header: name -> value.
@@ -103,33 +120,32 @@ fn lua_type(name: &str) -> u32 {
     panic!("{name} not in enum LuaType");
 }
 
+const NAMES: [&str; 12] = [
+    "c_echo_int",
+    "c_echo_str",
+    "c_types",
+    "c_push_many",
+    "c_bad",
+    "c_spin",
+    "c_bools",
+    "c_nils",
+    "c_float",
+    "c_misc",
+    "c_start",
+    "c_short",
+];
+
 #[test]
-fn add_function_registers_names_in_order() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
-    let names: Vec<String> = g.state().lua_registered.iter().map(|(n, _)| n.clone()).collect();
-    assert_eq!(
-        names,
-        [
-            "c_echo_int",
-            "c_echo_str",
-            "c_types",
-            "c_push_many",
-            "c_bad",
-            "c_spin",
-            "c_bools",
-            "c_nils",
-            "c_float",
-            "c_misc",
-            "c_start"
-        ]
-    );
+fn registrations_after_init_lua() {
+    let Some(mut g) = load() else { return };
+    let names: Vec<String> = g.take_registrations().into_iter().map(|r| r.0).collect();
+    assert_eq!(names, NAMES);
+    assert!(g.take_registrations().is_empty());
 }
 
 #[test]
 fn ints_round_trip_and_wrong_types_read_as_zero() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     assert_eq!(
         call(&mut g, "c_echo_int", vec![LuaValue::Int(41)]).unwrap(),
         [LuaValue::Int(42)]
@@ -148,8 +164,7 @@ fn ints_round_trip_and_wrong_types_read_as_zero() {
 
 #[test]
 fn bytes_round_trip_with_embedded_nul() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     let s = b"a\0b\xffc".to_vec();
     let mut want = s.clone();
     want.push(b'!');
@@ -161,8 +176,7 @@ fn bytes_round_trip_with_embedded_nul() {
 
 #[test]
 fn oversized_string_is_an_error_naming_the_size() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     let e = call(&mut g, "c_echo_str", vec![LuaValue::Str(vec![b'x'; 0x20000])]).unwrap_err();
     assert!(
         e.contains("getArgString/getArgBytes") && e.contains("131072"),
@@ -172,8 +186,7 @@ fn oversized_string_is_an_error_naming_the_size() {
 
 #[test]
 fn arg_types_match_the_sdk_enum() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     let args = vec![
         LuaValue::Nil,
         LuaValue::Bool(true),
@@ -199,32 +212,35 @@ fn arg_types_match_the_sdk_enum() {
 }
 
 #[test]
-fn only_the_returned_count_is_the_callers_concern() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
-    // The function pushes three values and returns 2; the host sees all
-    // pushes and the return value is the count to keep.
-    let f = addr(&mut g, "c_push_many");
-    g.state().lua_rets.clear();
-    assert_eq!(g.call_function(f, &[0]).unwrap(), 2);
+fn call_returns_top_n() {
+    let Some(mut g) = load() else { return };
+    // The function pushes 1, 2, 3 and returns 2: the caller gets the last two.
     assert_eq!(
-        g.state().lua_rets,
-        [LuaValue::Int(1), LuaValue::Int(2), LuaValue::Int(3)]
+        call(&mut g, "c_push_many", vec![]).unwrap(),
+        [LuaValue::Int(2), LuaValue::Int(3)]
     );
 }
 
 #[test]
+fn returning_more_than_pushed_is_an_error() {
+    let Some((mut g, dev)) = load_with(Calibration::default_estimates(), false, Backend::default()) else {
+        return;
+    };
+    let e = call(&mut g, "c_short", vec![]).unwrap_err();
+    assert_eq!(e, "C function returned 3 values but pushed 1");
+    assert_eq!(dev.borrow().stopped.as_deref(), Some(e.as_str()));
+}
+
+#[test]
 fn unsupported_member_stops_the_game_by_name() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     let e = call(&mut g, "c_bad", vec![]).unwrap_err();
     assert!(e.contains("registerClass") && e.contains("not supported"), "{e}");
 }
 
 #[test]
 fn arg_bool_is_lua_truthiness() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     let args = vec![
         LuaValue::Nil,
         LuaValue::Bool(false),
@@ -239,8 +255,7 @@ fn arg_bool_is_lua_truthiness() {
 
 #[test]
 fn arg_is_nil_reports_nil_only() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     let args = vec![LuaValue::Nil, LuaValue::Bool(false), LuaValue::Int(0)];
     let want = [1, 0, 0].map(LuaValue::Int);
     assert_eq!(call(&mut g, "c_nils", args).unwrap(), want);
@@ -248,8 +263,7 @@ fn arg_is_nil_reports_nil_only() {
 
 #[test]
 fn floats_round_trip_through_the_vfp_registers() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     assert_eq!(
         call(&mut g, "c_float", vec![LuaValue::Float(1.5)]).unwrap(),
         [LuaValue::Float(3.25)]
@@ -264,8 +278,7 @@ fn floats_round_trip_through_the_vfp_registers() {
 
 #[test]
 fn push_bool_nil_string_and_function() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     let echo = addr(&mut g, "c_echo_int");
     assert_eq!(
         call(&mut g, "c_misc", vec![]).unwrap(),
@@ -281,18 +294,154 @@ fn push_bool_nil_string_and_function() {
 
 #[test]
 fn another_unsupported_member_is_named_too() {
-    let Some((mut g, r)) = load(true) else { return };
-    r.unwrap();
+    let Some(mut g) = load() else { return };
     let e = call(&mut g, "c_start", vec![]).unwrap_err();
     assert!(e.contains("pd->lua->start is not supported"), "{e}");
 }
 
 #[test]
 fn lua_calls_need_a_lua_game() {
-    let Some((_, r)) = load(false) else { return };
-    let e = r.unwrap_err();
+    let Some(mut g) = load() else { return };
+    g.state().hybrid = false;
+    let (entry, root) = (g.state().image.entry, g.state().api_root);
+    let e = g.call_function(entry, &[root, 1, 0]).unwrap_err().0;
     assert!(
         e.contains("lua.addFunction needs a Lua game (hybrid mode)"),
         "{e}"
     );
+}
+
+#[test]
+fn non_hybrid_load_still_requires_update_callback() {
+    let Some((elf, sdk)) = example() else { return };
+    let dev = device(&elf, &sdk, Calibration::default_estimates());
+    // hybrid-echo sets no update callback.
+    let e = ArmGame::load(dev, &elf, Some(&sdk), false, Backend::default())
+        .err()
+        .expect("a C-only load needs an update callback");
+    assert!(
+        e.0.contains("the game did not call setUpdateCallback during kEventInit"),
+        "{}",
+        e.0
+    );
+}
+
+#[test]
+fn call_charges_c_cycles_once_plus_the_flat_overhead() {
+    let Some((mut g, dev)) = load_with(Calibration::default_estimates(), true, Backend::default()) else {
+        return;
+    };
+    let before = dev.borrow().ledger.clone();
+    let f = addr(&mut g, "c_echo_int");
+    let prefix = vec!["update main.lua:12".to_string()];
+    g.call_lua_function(f, vec![LuaValue::Int(1)], &prefix).unwrap();
+    // The emulated blocks of this call (reset by each call).
+    let blocks = g.state().frame_cycles;
+    assert!(blocks > 0.0);
+    let d = dev.borrow();
+    let c_after = d.ledger.frame_cycles(Category::C);
+    let c_before = before.frame_cycles(Category::C);
+    let want = blocks + LUA_TO_C_CALL_CYCLES;
+    assert!(
+        ((c_after - c_before) as f64 - want).abs() <= 1.0,
+        "C cycles {} vs blocks {blocks} + overhead",
+        c_after - c_before
+    );
+    // Nothing else is charged to Lua or the other C-side categories twice:
+    // the rest of the ledger is only the pd->lua calls (Other).
+    for cat in Category::ALL {
+        if cat != Category::C && cat != Category::Other {
+            assert_eq!(d.ledger.frame_cycles(cat), before.frame_cycles(cat), "{cat:?}");
+        }
+    }
+    // The profile carries the same cycles, nested under the Lua caller.
+    let rows = &d.profile.folded;
+    assert!(
+        rows.keys()
+            .any(|k| k.starts_with("update main.lua:12;c_echo_int")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.keys().all(|k| k.starts_with("update main.lua:12")),
+        "{rows:?}"
+    );
+    let c_rows: u64 = rows
+        .iter()
+        .filter(|(k, _)| !k.contains("[lua."))
+        .map(|(_, v)| v)
+        .sum();
+    assert!((c_rows as f64 - want).abs() <= 2.0, "profile {c_rows} vs {want}");
+}
+
+#[test]
+fn spin_hits_the_watchdog() {
+    // The watchdog is 10 s of device time; shrink the clock so it is quick.
+    let mut cal = Calibration::builtin();
+    cal.cpu_hz = 1_000_000;
+    let Some((mut g, dev)) = load_with(cal, false, Backend::default()) else {
+        return;
+    };
+    let f = addr(&mut g, "c_spin");
+    let e = g.call_lua_function(f, vec![LuaValue::Int(1)], &[]).unwrap_err().0;
+    assert!(e.contains("over 10 s of device time"), "{e}");
+    assert_eq!(dev.borrow().stopped.as_deref(), Some(e.as_str()));
+}
+
+#[test]
+fn set_update_callback_is_ignored_in_hybrid() {
+    // c-stress is a C-only game that sets an update callback.
+    let Some((elf, sdk)) = build("c-stress") else {
+        eprintln!("PLAYDATE_SDK_PATH not set or arm-none-eabi-gcc missing; skipping");
+        return;
+    };
+    let dev = device(&elf, &sdk, Calibration::default_estimates());
+    ArmGame::load_hybrid(dev.clone(), &elf, Some(&sdk), false, Backend::default()).unwrap();
+    assert!(dev
+        .borrow()
+        .log
+        .iter()
+        .any(|l| l.contains("setUpdateCallback ignored in hybrid mode")));
+}
+
+#[test]
+fn heap_is_reported_after_a_call() {
+    let Some((mut g, dev)) = load_with(Calibration::default_estimates(), false, Backend::default()) else {
+        return;
+    };
+    call(&mut g, "c_echo_str", vec![LuaValue::Str(b"abc".to_vec())]).unwrap();
+    assert_eq!(dev.borrow().c_heap, g.state().heap.bytes_in_use);
+}
+
+/// Runs every example function (except the ones that stop the game) on
+/// `backend`; the results and the per-category ledger.
+#[cfg(feature = "thumb")]
+fn run_all(backend: Backend) -> Option<(Vec<Vec<LuaValue>>, Vec<u64>)> {
+    let (mut g, dev) = load_with(Calibration::default_estimates(), false, backend)?;
+    let calls: [(&str, Vec<LuaValue>); 7] = [
+        ("c_echo_int", vec![LuaValue::Int(41)]),
+        ("c_echo_str", vec![LuaValue::Str(b"a\0b".to_vec())]),
+        ("c_types", vec![LuaValue::Nil, LuaValue::Float(1.5)]),
+        ("c_push_many", vec![]),
+        ("c_bools", vec![LuaValue::Bool(false), LuaValue::Int(0)]),
+        ("c_float", vec![LuaValue::Float(1.5)]),
+        ("c_misc", vec![]),
+    ];
+    let mut out = vec![];
+    for (name, args) in calls {
+        out.push(call(&mut g, name, args).unwrap());
+    }
+    let d = dev.borrow();
+    let cycles = Category::ALL.iter().map(|c| d.ledger.frame_cycles(*c)).collect();
+    Some((out, cycles))
+}
+
+#[cfg(feature = "thumb")]
+#[test]
+fn unicorn_and_thumb_give_identical_ledgers() {
+    let Some(u) = run_all(Backend::Unicorn) else {
+        return;
+    };
+    let t = run_all(Backend::Thumb).unwrap();
+    assert!(u.1.iter().sum::<u64>() > 0);
+    assert_eq!(u, t);
 }
