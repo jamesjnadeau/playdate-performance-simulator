@@ -1,0 +1,99 @@
+// Hybrid sample for the Playdate performance simulator: a Lua game
+// (Source/main.lua) that calls C functions registered with pd->lua->addFunction.
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "pd_api.h"
+
+static PlaydateAPI* pd;
+
+// c_echo_int(n) -> n + 1
+static int c_echo_int(lua_State* L)
+{
+	(void)L;
+	pd->lua->pushInt(pd->lua->getArgInt(1) + 1);
+	return 1;
+}
+
+// c_echo_str(s) -> s .. "!" (byte-safe: embedded NULs survive)
+static int c_echo_str(lua_State* L)
+{
+	(void)L;
+	size_t len = 0;
+	const char* s = pd->lua->getArgBytes(1, &len);
+	char* out = malloc(len + 1);
+	memcpy(out, s, len);
+	out[len] = '!';
+	pd->lua->pushBytes(out, len + 1);
+	free(out);
+	return 1;
+}
+
+// c_types(...) -> the pd->lua->getArgType of each argument, as ints
+static int c_types(lua_State* L)
+{
+	(void)L;
+	int n = pd->lua->getArgCount();
+	for (int i = 1; i <= n; i++) {
+		pd->lua->pushInt((int)pd->lua->getArgType(i, NULL));
+	}
+	return n;
+}
+
+// c_push_many() pushes three ints but returns only two of them
+static int c_push_many(lua_State* L)
+{
+	(void)L;
+	pd->lua->pushInt(1);
+	pd->lua->pushInt(2);
+	pd->lua->pushInt(3);
+	return 2;
+}
+
+// c_bad() uses an unsupported part of pd->lua (the simulator must say so)
+static int c_bad(lua_State* L)
+{
+	(void)L;
+	const char* err = NULL;
+	pd->lua->registerClass("Bad", NULL, NULL, 0, &err);
+	return 0;
+}
+
+// c_spin() reads its argument forever (the simulator's watchdog must stop it)
+static int c_spin(lua_State* L)
+{
+	(void)L;
+	volatile int sum = 0;
+	for (;;) {
+		sum += pd->lua->getArgInt(1);
+	}
+	return 0;
+}
+
+static int noop_update(void* ud)
+{
+	(void)ud;
+	return 0;
+}
+
+int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg)
+{
+	(void)arg;
+	if (event == kEventInit) {
+		pd = playdate;
+		// Lua games ignore this; it keeps loaders that insist on a C update
+		// callback working.
+		pd->system->setUpdateCallback(noop_update, pd);
+	}
+	if (event == kEventInitLua) {
+		const char* err = NULL;
+		pd->lua->addFunction(c_echo_int, "c_echo_int", &err);
+		pd->lua->addFunction(c_echo_str, "c_echo_str", &err);
+		pd->lua->addFunction(c_types, "c_types", &err);
+		pd->lua->addFunction(c_push_many, "c_push_many", &err);
+		pd->lua->addFunction(c_bad, "c_bad", &err);
+		pd->lua->addFunction(c_spin, "c_spin", &err);
+	}
+	return 0;
+}

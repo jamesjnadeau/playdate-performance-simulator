@@ -1,0 +1,6 @@
+name=Hybrid Echo
+author=Playdate Performance Simulator
+description=A Lua game calling C functions through the pd->lua API
+bundleID=dev.pdsim.hybridecho
+version=1.0
+buildNumber=1

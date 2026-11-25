@@ -6,7 +6,7 @@ use crate::cpu::{Backend, Cpu, CpuError, Hooks, Reg, Region};
 use crate::elf::{self, Image};
 use crate::heap::Heap;
 use crate::layout::{Kind, Layout, Member, Signature};
-use pdsim_core::{Category, FrameStats};
+use pdsim_core::{Category, FrameStats, LuaValue};
 use pdsim_device::{Game, GameError, InputScript, SharedDevice};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -85,6 +85,14 @@ pub struct ArmState {
     pub tables: HashMap<u32, Vec<u32>>,
     pub next_table: u32,
     pub scratch_next: u32,
+    /// The current native-function call's arguments (`pd->lua->getArg*`).
+    pub lua_args: Vec<LuaValue>,
+    /// Values the current call pushed (`pd->lua->push*`).
+    pub lua_rets: Vec<LuaValue>,
+    /// `(name, ARM address)` from `pd->lua->addFunction`, drained by the caller.
+    pub lua_registered: Vec<(String, u32)>,
+    /// Set by the loader for a Lua game: `pd->lua` is then simulated.
+    pub hybrid: bool,
     pub profile: bool,
     pub button_cb: Option<(u32, u32)>,
     /// Instructions per class not yet reported as features.
@@ -598,6 +606,10 @@ impl ArmGame {
             tables: HashMap::new(),
             next_table: 1,
             scratch_next: SCRATCH_ADDR,
+            lua_args: vec![],
+            lua_rets: vec![],
+            lua_registered: vec![],
+            hybrid: false,
             profile,
             button_cb: None,
             class_counts: [0.0; 12],
@@ -678,6 +690,13 @@ impl ArmGame {
     pub fn set_block_probe(&mut self, probe: BlockProbe) {
         self.cpu.set_write_log(true);
         self.st.probe = Some(probe);
+    }
+
+    /// Selects hybrid (Lua + C) behavior of `pd->lua`; until `load_hybrid`
+    /// exists, tests set it after `load`.
+    #[doc(hidden)]
+    pub fn set_hybrid(&mut self, hybrid: bool) {
+        self.st.hybrid = hybrid;
     }
 
     /// Calls a function in the game with integer arguments.

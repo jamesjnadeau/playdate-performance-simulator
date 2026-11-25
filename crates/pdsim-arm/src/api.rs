@@ -8,7 +8,7 @@
 use crate::abi::{self, Arg};
 use crate::cpu::Cpu;
 use crate::emu::*;
-use pdsim_core::{Category, Work};
+use pdsim_core::{Category, LuaValue, Work};
 use pdsim_gfx::sprite::{CollisionResponse, DrawItem, RectF};
 use pdsim_gfx::*;
 
@@ -235,7 +235,8 @@ pub fn dispatch(cpu: &mut dyn Cpu<ArmState>, st: &mut ArmState, idx: usize) {
     set_ret(cpu, sig.ret, ret);
 }
 
-/// Sound, Lua, JSON, scoreboards and networking are not simulated. Sound
+/// Sound, JSON, scoreboards and networking are not simulated (`lua.*` is
+/// handled in [`lua`]). Sound
 /// objects still get non-null handles, and playing charges the calibrated
 /// sound cost, so games keep running and their audio calls show up.
 fn stub(st: &mut ArmState, idx: usize, name: &str, sig: &crate::layout::Signature) -> Option<Ret> {
@@ -1188,9 +1189,169 @@ fn run(
         // ------------------------------------------------------------ files
         n if n.starts_with("file.") => return file(cpu, st, &n[5..], a),
 
+        n if n.starts_with("lua.") => lua(cpu, st, n, a),
         _ => return None,
     };
     r
+}
+
+/// `enum LuaType` in `pd_api_lua.h` (checked against the header by
+/// `tests/lua_api.rs`).
+const LUA_TYPE_NIL: u32 = 0;
+const LUA_TYPE_BOOL: u32 = 1;
+const LUA_TYPE_INT: u32 = 2;
+const LUA_TYPE_FLOAT: u32 = 3;
+const LUA_TYPE_STRING: u32 = 4;
+const LUA_TYPE_FUNCTION: u32 = 6;
+
+/// The `pd->lua` subset: argument getters and result pushers for native
+/// functions of a Lua game. Every other member of `struct playdate_lua`
+/// (the names come from the SDK headers) stops the game.
+fn lua(cpu: &mut dyn Cpu<ArmState>, st: &mut ArmState, name: &str, a: &[Arg]) -> Option<Ret> {
+    let member = name.strip_prefix("lua.").unwrap_or(name);
+    if !st.hybrid {
+        st.error = Some(format!("C API {name} needs a Lua game (hybrid mode)"));
+        return Some(Ret::I(0));
+    }
+    // 1-based argument `pos`; out of range reads as nil.
+    let arg = |st: &ArmState, i: usize| -> LuaValue {
+        let pos = ri(a, i);
+        usize::try_from(pos)
+            .ok()
+            .and_then(|p| p.checked_sub(1))
+            .and_then(|p| st.lua_args.get(p))
+            .cloned()
+            .unwrap_or(LuaValue::Nil)
+    };
+    let mut bytes = 0u64;
+    let ret = match member {
+        "addFunction" => {
+            let (f, n) = (ru(a, 0), cpu.cstr(ru(a, 1)));
+            st.lua_registered.push((n, f));
+            cpu.w32(ru(a, 2), 0);
+            Ret::I(1)
+        }
+        "pushFunction" => {
+            st.lua_rets.push(LuaValue::CFunction(ru(a, 0)));
+            Ret::None
+        }
+        "getArgCount" => Ret::I(st.lua_args.len() as u32),
+        "getArgType" => {
+            cpu.w32(ru(a, 1), 0);
+            Ret::I(match arg(st, 0) {
+                LuaValue::Nil => LUA_TYPE_NIL,
+                LuaValue::Bool(_) => LUA_TYPE_BOOL,
+                LuaValue::Int(_) => LUA_TYPE_INT,
+                LuaValue::Float(_) => LUA_TYPE_FLOAT,
+                LuaValue::Str(_) => LUA_TYPE_STRING,
+                LuaValue::CFunction(_) => LUA_TYPE_FUNCTION,
+                LuaValue::Other(t) => t,
+            })
+        }
+        "argIsNil" => Ret::I((arg(st, 0) == LuaValue::Nil) as u32),
+        "getArgBool" => Ret::I(matches!(arg(st, 0), LuaValue::Bool(true)) as u32),
+        "getArgInt" => Ret::I(match arg(st, 0) {
+            LuaValue::Int(i) => i as u32,
+            LuaValue::Float(f) => f as i32 as u32,
+            _ => 0,
+        }),
+        "getArgFloat" => Ret::F(match arg(st, 0) {
+            LuaValue::Int(i) => i as f32,
+            LuaValue::Float(f) => f,
+            _ => 0.0,
+        }),
+        "getArgString" | "getArgBytes" => {
+            let bytes_call = member == "getArgBytes";
+            let LuaValue::Str(s) = arg(st, 0) else {
+                if bytes_call {
+                    cpu.w32(ru(a, 1), 0);
+                }
+                return Some(Ret::I(0));
+            };
+            let limit = API_SIZE - (SCRATCH_ADDR - API_BASE);
+            if s.len() as u64 + 1 > limit as u64 {
+                st.error = Some(format!(
+                    "pd->lua->getArgString/getArgBytes: a {} byte string does not fit the simulator's {limit} byte buffer",
+                    s.len()
+                ));
+                return Some(Ret::I(0));
+            }
+            bytes = s.len() as u64;
+            let p = st.scratch(s.len() as u32 + 1);
+            let mut b = s;
+            if bytes_call {
+                cpu.w32(ru(a, 1), b.len() as u32);
+            }
+            b.push(0);
+            cpu.write(p, &b);
+            Ret::I(p)
+        }
+        "pushNil" => {
+            st.lua_rets.push(LuaValue::Nil);
+            Ret::None
+        }
+        "pushBool" => {
+            st.lua_rets.push(LuaValue::Bool(ri(a, 0) != 0));
+            Ret::None
+        }
+        "pushInt" => {
+            st.lua_rets.push(LuaValue::Int(ri(a, 0)));
+            Ret::None
+        }
+        "pushFloat" => {
+            st.lua_rets.push(LuaValue::Float(rf(a, 0)));
+            Ret::None
+        }
+        "pushString" | "pushBytes" => {
+            let p = ru(a, 0);
+            let b = if member == "pushBytes" {
+                cpu.bytes(p, ru(a, 1).min(1 << 24) as usize)
+            } else {
+                c_bytes(cpu, p)
+            };
+            bytes = b.len() as u64;
+            st.lua_rets.push(LuaValue::Str(b));
+            Ret::None
+        }
+        _ => {
+            st.error = Some(format!("pd->lua->{member} is not supported by the simulator yet"));
+            return Some(Ret::I(0));
+        }
+    };
+    charge(
+        st,
+        Category::Other,
+        name,
+        Work {
+            bytes,
+            ..Default::default()
+        },
+    );
+    Some(ret)
+}
+
+/// The bytes of the NUL-terminated string at `p` (not lossy, unlike `cstr`).
+fn c_bytes(cpu: &dyn Cpu<ArmState>, p: u32) -> Vec<u8> {
+    let mut out = vec![];
+    let mut at = p;
+    while at != 0 && out.len() < (1 << 24) {
+        let chunk = cpu.bytes(at, 64);
+        let chunk = if chunk.is_empty() { cpu.bytes(at, 1) } else { chunk };
+        if chunk.is_empty() {
+            break;
+        }
+        match chunk.iter().position(|&c| c == 0) {
+            Some(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                break;
+            }
+            None => {
+                at += chunk.len() as u32;
+                out.extend_from_slice(&chunk);
+            }
+        }
+    }
+    out
 }
 
 fn pdsim_device_epoch() -> f64 {

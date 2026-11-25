@@ -28,6 +28,10 @@ name = "c_game"
 required-features = ["unicorn"]
 
 [[test]]
+name = "lua_api"
+required-features = ["unicorn"]
+
+[[test]]
 name = "thumb_vs_unicorn"
 required-features = ["unicorn", "thumb"]
 
