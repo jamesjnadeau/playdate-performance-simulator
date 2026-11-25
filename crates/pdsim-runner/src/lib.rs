@@ -5,6 +5,11 @@ use pdsim_device::{Device, Game, GameError};
 use pdsim_lua::{LuaGame, LuaOptions};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(feature = "c-games", feature = "thumb"))]
+mod hybrid;
+#[cfg(any(feature = "c-games", feature = "thumb"))]
+pub use hybrid::HybridGame;
+
 /// What kind of game a path holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameKind {
@@ -12,6 +17,9 @@ pub enum GameKind {
     Lua(PathBuf),
     /// A C game; the path is its device build (`pdex.elf`).
     C(PathBuf),
+    /// A Lua game with a C extension: `main.lua` in `source` and the
+    /// `pdex.elf` beside it.
+    Hybrid { source: PathBuf, elf: PathBuf },
 }
 
 impl GameKind {
@@ -20,35 +28,87 @@ impl GameKind {
         match self {
             GameKind::Lua(d) => d.clone(),
             GameKind::C(elf) => elf.parent().map(Path::to_path_buf).unwrap_or_default(),
+            GameKind::Hybrid { source, .. } => source.clone(),
         }
     }
 }
 
+/// Which side of a folder holding both `main.lua` and `pdex.elf` to run
+/// (a committed `pdex.elf` may be stale).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Force {
+    /// Run `main.lua` only.
+    Lua,
+    /// Run `pdex.elf` only.
+    C,
+}
+
 /// Detects the game in `path`: a `main.lua` folder (or its parent with a
-/// `Source/` folder), a `pdex.elf`, or a folder containing one.
+/// `Source/` folder), a `pdex.elf`, a folder containing one, or a folder
+/// with both (hybrid).
 pub fn detect(path: &Path) -> Result<GameKind, GameError> {
+    detect_with(path, None)
+}
+
+/// [`detect`], with one side forced. A path to a `pdex.elf` or `main.lua`
+/// file always means that file's kind.
+pub fn detect_with(path: &Path, force: Option<Force>) -> Result<GameKind, GameError> {
+    detect_noted(path, force).map(|(k, _)| k)
+}
+
+/// [`detect_with`] and a warning for layouts that look hybrid but are not.
+fn detect_noted(path: &Path, force: Option<Force>) -> Result<(GameKind, Option<String>), GameError> {
     if path.is_file() {
         if path.extension().is_some_and(|e| e == "elf") {
-            return Ok(GameKind::C(path.to_path_buf()));
+            return Ok((GameKind::C(path.to_path_buf()), None));
         }
         if path.file_name().is_some_and(|n| n == "main.lua") {
-            return Ok(GameKind::Lua(
-                path.parent().unwrap_or(Path::new(".")).to_path_buf(),
-            ));
+            let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            return Ok((GameKind::Lua(dir), None));
         }
     }
-    for dir in [path.to_path_buf(), path.join("Source")] {
-        if dir.join("main.lua").is_file() {
-            return Ok(GameKind::Lua(dir));
-        }
-        if dir.join("pdex.elf").is_file() {
-            return Ok(GameKind::C(dir.join("pdex.elf")));
-        }
-    }
-    Err(GameError(format!(
-        "{}: no main.lua or pdex.elf found (expected a game folder, its Source/ folder, or a pdex.elf)",
-        path.display()
-    )))
+    // (folder, has main.lua, has pdex.elf), the folder itself first.
+    let dirs: Vec<(PathBuf, bool, bool)> = [path.to_path_buf(), path.join("Source")]
+        .into_iter()
+        .map(|d| {
+            let (l, e) = (d.join("main.lua").is_file(), d.join("pdex.elf").is_file());
+            (d, l, e)
+        })
+        .collect();
+    let lua = dirs.iter().find(|d| d.1);
+    let elf = dirs.iter().find(|d| d.2);
+    let kind = match force {
+        Some(Force::Lua) => lua.map(|d| GameKind::Lua(d.0.clone())),
+        Some(Force::C) => elf.map(|d| GameKind::C(d.0.join("pdex.elf"))),
+        None => dirs
+            .iter()
+            .find(|d| d.1 && d.2)
+            .map(|d| GameKind::Hybrid {
+                source: d.0.clone(),
+                elf: d.0.join("pdex.elf"),
+            })
+            .or_else(|| lua.map(|d| GameKind::Lua(d.0.clone())))
+            .or_else(|| elf.map(|d| GameKind::C(d.0.join("pdex.elf")))),
+    };
+    let Some(kind) = kind else {
+        let missing = match force {
+            Some(Force::Lua) => "no main.lua found (expected a game folder or its Source/ folder)",
+            Some(Force::C) => "no pdex.elf found (expected a game folder, its Source/ folder, or a pdex.elf)",
+            None => {
+                "no main.lua or pdex.elf found (expected a game folder, its Source/ folder, or a pdex.elf)"
+            }
+        };
+        return Err(GameError(format!("{}: {missing}", path.display())));
+    };
+    let note = match (&kind, lua, elf) {
+        (GameKind::Lua(src), Some(_), Some(e)) if force.is_none() && e.0 != *src => Some(format!(
+            "[pdsim] {} is not next to main.lua in {}; running Lua only (a hybrid game needs both in the same folder)",
+            e.0.join("pdex.elf").display(),
+            src.display()
+        )),
+        _ => None,
+    };
+    Ok((kind, note))
 }
 
 /// Which CPU emulator runs a C game (exists when C games are supported).
@@ -83,6 +143,8 @@ pub struct RunConfig {
     pub sdk: Option<PathBuf>,
     /// Attribute cycles to functions.
     pub profile: bool,
+    /// Run only one side of a game that has both `main.lua` and `pdex.elf`.
+    pub force: Option<Force>,
     /// The CPU emulator for C games.
     #[cfg(any(feature = "c-games", feature = "thumb"))]
     pub cpu: CpuBackend,
@@ -116,6 +178,7 @@ impl Default for RunConfig {
             data_dir: None,
             sdk: Device::sdk_from_env(),
             profile: true,
+            force: None,
             #[cfg(any(feature = "c-games", feature = "thumb"))]
             cpu: default_cpu(),
         }
@@ -124,7 +187,7 @@ impl Default for RunConfig {
 
 /// Loads the game at `path`.
 pub fn load(path: &Path, cfg: &RunConfig) -> Result<Box<dyn Game>, GameError> {
-    let kind = detect(path)?;
+    let (kind, note) = detect_noted(path, cfg.force)?;
     let game_dir = kind.game_dir();
     let data_dir = cfg.data_dir.clone().unwrap_or_else(|| {
         let name = game_dir
@@ -144,19 +207,49 @@ pub fn load(path: &Path, cfg: &RunConfig) -> Result<Box<dyn Game>, GameError> {
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| GameError(format!("creating {}: {e}", data_dir.display())))?;
     let dev = Device::new(cfg.calibration.clone(), &game_dir, &data_dir, cfg.sdk.clone()).shared();
-    match kind {
-        GameKind::Lua(_) => {
-            let g = LuaGame::load(
-                dev,
-                LuaOptions {
-                    profile: cfg.profile,
-                    ..Default::default()
-                },
-            )?;
-            Ok(Box::new(g))
-        }
-        GameKind::C(elf) => load_c(dev, &elf, cfg),
+    if let Some(note) = note {
+        dev.borrow_mut().log_line(note);
     }
+    match kind {
+        GameKind::Lua(_) => load_lua(dev, cfg),
+        GameKind::C(elf) => load_c(dev, &elf, cfg),
+        GameKind::Hybrid { elf, .. } => load_hybrid(dev, &elf, cfg),
+    }
+}
+
+fn load_lua(dev: pdsim_device::SharedDevice, cfg: &RunConfig) -> Result<Box<dyn Game>, GameError> {
+    let g = LuaGame::load(
+        dev,
+        LuaOptions {
+            profile: cfg.profile,
+            ..Default::default()
+        },
+    )?;
+    Ok(Box::new(g))
+}
+
+/// Without C support a folder with both files runs its Lua only.
+#[cfg(not(any(feature = "c-games", feature = "thumb")))]
+fn load_hybrid(
+    dev: pdsim_device::SharedDevice,
+    _elf: &Path,
+    cfg: &RunConfig,
+) -> Result<Box<dyn Game>, GameError> {
+    dev.borrow_mut()
+        .log_line("[pdsim] this build has no C support; running main.lua only, pdex.elf is ignored");
+    load_lua(dev, cfg)
+}
+
+#[cfg(any(feature = "c-games", feature = "thumb"))]
+fn load_hybrid(
+    dev: pdsim_device::SharedDevice,
+    elf: &Path,
+    cfg: &RunConfig,
+) -> Result<Box<dyn Game>, GameError> {
+    if cfg.sdk.is_none() {
+        return Err(GameError(SDK_NEEDED.to_string()));
+    }
+    Ok(Box::new(HybridGame::load(dev, elf, cfg)?))
 }
 
 /// Shown when a C game is loaded without an SDK. The browser UI matches on

@@ -8,6 +8,9 @@
 
 static PlaydateAPI* pd;
 
+// Held for the whole run, so the C heap is never empty in memory reports.
+static char* volatile scratch_state;
+
 // c_echo_int(n) -> n + 1
 static int c_echo_int(lua_State* L)
 {
@@ -134,6 +137,8 @@ int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg)
 	(void)arg;
 	if (event == kEventInit) {
 		pd = playdate;
+		scratch_state = malloc(4096);
+		memset(scratch_state, 0, 4096);
 	}
 	if (event == kEventInitLua) {
 		const char* err = NULL;
