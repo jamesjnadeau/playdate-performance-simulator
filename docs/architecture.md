@@ -78,6 +78,42 @@ attributed to the calling Lua function with a `[graphics.fillRect]` leaf.
 - `getFrame` mirrors the framebuffer into emulated memory and syncs it around
   graphics calls and at frame end.
 
+## Hybrid games (Lua + C)
+
+A hybrid game is `main.lua` plus a `pdex.elf` in the same folder
+(`pdsim-runner/src/hybrid.rs`).
+
+- **One device, one clock.** `HybridGame` creates one `Device`, then a
+  `LuaGame` and an `ArmGame` on it, so both sides charge the same ledger and
+  scheduler, share the framebuffer and sprites, and see the same
+  `getCurrentTimeMilliseconds`.
+- **Startup.** The ELF loads first and its event handler gets `kEventInit`
+  and `kEventInitLua`, where it calls `pd->lua->addFunction`. The
+  registrations are then installed as Lua globals and `main.lua` runs.
+- **Frame loop.** Lua owns it: `playdate.update` runs each frame. A C
+  `setUpdateCallback` is ignored with a log line.
+- **Data frame.** Lua and C do not share a live Lua state. A call crosses as
+  a list of `LuaValue`s (`pdsim-core`) for the arguments and another for the
+  results. `pd->lua->get*` reads the argument list and `push*` fills the
+  result list. A C function cannot call back into Lua, so a re-entrant call
+  is an error.
+- **Call path.** Lua calls the registered global; the native closure builds
+  the argument list and calls `ArmGame::call_lua_function`, which runs the C
+  function in the emulator; the pushed results become the Lua return values.
+- **Costs.** The C function's own cycles go to `Category::C`. Each call also
+  charges a flat 200 cycles (`LUA_TO_C_CALL_CYCLES`, `Category::C`), and each
+  `pd->lua` call a flat `Category::Other` charge. Both are unmeasured
+  placeholders ([accuracy](accuracy.md)).
+- **Profile nesting.** The Lua call stack at the call is the prefix of the C
+  stack, so C functions show up under the calling Lua function
+  (`onInput menu.lua:86;respondToString`). A function reached through a
+  value from `pd->lua->pushFunction` runs without the Lua prefix.
+
+### Not supported yet
+
+The 16 `struct playdate_lua` members that are not implemented stop the game
+with an error naming the member: `registerClass`, `indexMetatable`, `start`, `stop`, `getArgObject`, `getBitmap`, `getSprite`, `pushBitmap`, `pushSprite`, `pushObject`, `retainObject`, `releaseObject`, `setUserValue`, `getUserValue`, `callFunction`, `callFunction_deprecated`. The next phase should start with objects (`registerClass` and friends) and `callFunction`.
+
 ## Shared device state (`pdsim-device`, `pdsim-gfx`)
 
 `Device` holds the ledger, scheduler, graphics, sprites, input, the file

@@ -58,7 +58,16 @@ in `pdsim run --frames-out`.
   device for the common cases (see the golden tests), but some details
   (ellipse edge pixels, text kerning edge cases, `drawSampled`, blur) are
   approximations, and rotated/scaled drawing uses nearest-neighbour sampling.
-- Not simulated: video, networking, scoreboards, the system menu, Lua+C
-  hybrid games (C games must set an update callback), and `pdz`/`pdi`
+- Hybrid (Lua+C) games: the cost of a Lua-to-C call is a flat 200 cycles
+  (`LUA_TO_C_CALL_CYCLES`) and each `pd->lua` call charges a flat amount in
+  the `other` category. Neither has been measured on a device; both are
+  placeholders. The C function's own cycles use the normal C cost model. A
+  game that crosses the boundary a few times per frame is barely affected; a
+  game making thousands of calls per frame may be off by an unknown amount.
+  Measure a loop of such calls on a device before trusting that part of a
+  hybrid report.
+- Not simulated: video, networking, scoreboards, the system menu, the
+  `pd->lua` API beyond the subset (see [Not supported
+  yet](architecture.md#not-supported-yet)), and `pdz`/`pdi`
   compiled assets (games run from their source folder with PNG images and
   `.fnt` fonts).

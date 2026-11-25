@@ -30,8 +30,24 @@ assets.
 and `arm-none-eabi-gcc`), then pass the folder that holds `pdex.elf`, or
 the file itself. Assets are read from the same folder as `pdex.elf`, so
 copy or link them next to it if they live in `Source/`. The game must
-register an update callback with `pd->system->setUpdateCallback`; Lua+C
-hybrid games are not supported.
+register an update callback with `pd->system->setUpdateCallback`.
+
+**Hybrid (Lua + C)**: a folder (or its `Source/`) holding both `main.lua`
+and `pdex.elf` runs as a hybrid game: Lua drives the frames and calls the C
+functions registered with `pd->lua->addFunction`. Pass the folder as usual;
+no flag is needed. To isolate one side use `--lua-only` (the C functions are
+not registered, so calls to them fail) or `--c-only` (runs only `pdex.elf`,
+which then needs an update callback). Comparing a normal run with a
+`--lua-only` run shows what the C side adds. C time shows in the `c`
+category and the C functions in the hotspots under the Lua function that
+called them. If `pdex.elf` is in a different folder from `main.lua`, the game
+runs as Lua with a warning.
+
+A committed `pdex.elf` (or `pdex.so`) may be stale or not match the source.
+Rebuild it (`make device_bin` with the SDK) rather than trusting the one in
+the repository, and don't run a third-party game's committed binaries on the
+host. Only a subset of `pd->lua` is implemented; see [Not supported
+yet](architecture.md#not-supported-yet).
 
 ```bash
 pdsim run path/to/MyGame --frames 300

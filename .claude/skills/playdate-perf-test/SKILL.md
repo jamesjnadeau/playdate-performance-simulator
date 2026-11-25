@@ -35,9 +35,15 @@ export PLAYDATE_SDK_PATH=~/Developer/PlaydateSDK-3.1.2   # or wherever it is; ch
 | `MyGame/Source/main.lua` | `MyGame` or `MyGame/Source` |
 | `MyGame/main.lua` | `MyGame` |
 | C game with `pdex.elf` | the folder holding it, or the file |
+| Hybrid: `main.lua` and `pdex.elf` in the same folder (or its `Source/`) | the folder; detected automatically |
 | Only a `.pdx` | not supported: find the source project |
 
-Lua+C hybrid games are not supported. Run a short smoke test first:
+A folder with both `main.lua` and `pdex.elf` runs as a hybrid game (Lua
+loop, registered C functions callable). Force one side with `--lua-only` or
+`--c-only`. A `pdex.elf` that is not in the same folder as `main.lua` is
+ignored with a warning. Rebuild a stale `pdex.elf` from source
+(`make device_bin`) before testing; only a subset of `pd->lua` is implemented
+(other members stop the game with a named error). Run a short smoke test first:
 
 ```bash
 target/release/pdsim run GAME --frames 30 -q

@@ -15,6 +15,9 @@ a cost model you can calibrate on a real Playdate:
 - **C games** run their real device build (`pdex.elf`, ARM Thumb-2) in a
   Cortex-M7 emulator (Unicorn). Each basic block is decoded once with
   Capstone and costed by instruction class.
+- **Hybrid games** (Lua with a C extension) run both on one device and one
+  clock: Lua owns the frame loop and calls the C functions the extension
+  registered with `pd->lua->addFunction`.
 - **API calls** (graphics, sprites, files, …) are implemented natively and
   charged `base + per_pixel·pixels + per_row·rows + …`, measured from the
   work each call actually did.
@@ -78,6 +81,35 @@ make -C examples/c-stress device_bin
 cargo run --release -p pdsim-cli -- run examples/c-stress --frames 300
 ```
 
+### Hybrid games (Lua + C)
+
+A folder whose `Source/` (or the folder itself) holds both `main.lua` and
+`pdex.elf` is detected as a hybrid game. Build the extension with the SDK
+(`make device_bin`), then:
+
+```bash
+pdsim run MyGame --frames 300          # hybrid: Lua loop, C functions callable
+pdsim run MyGame --lua-only            # skip the C side (C functions are not registered)
+pdsim run MyGame --c-only              # run only pdex.elf, ignore main.lua
+```
+
+Time spent in C called from Lua is reported in the `c` category, and the C
+functions appear in the hotspots under the Lua function that called them.
+Limits of this first version:
+
+- Implemented `pd->lua` members: `addFunction`, `pushFunction`, `getArgCount`,
+  `getArgType`, `argIsNil`, `getArgBool`, `getArgInt`, `getArgFloat`,
+  `getArgString`, `getArgBytes`, `pushNil`, `pushBool`, `pushInt`,
+  `pushFloat`, `pushString`, `pushBytes`. The other 16 members stop the game
+  with an error naming the member (see [Not supported
+  yet](docs/architecture.md#not-supported-yet)).
+- Lua owns the frame loop: a C `setUpdateCallback` is ignored (a log line says so).
+- The Lua-to-C call overhead and the `pd->lua` call costs are flat
+  placeholders that have not been measured on a device
+  ([accuracy](docs/accuracy.md)).
+- A `pdex.elf` that is not next to `main.lua` is ignored (the game runs as Lua, with a warning).
+- The session server and the browser auto-detect only; there are no flags.
+
 ## Run in the browser
 
 The simulator also runs entirely in a browser tab: no server, no install.
@@ -118,6 +150,7 @@ pdsim run <game-dir | Source/ | pdex.elf>
     --sdk DIR                Playdate SDK (default: $PLAYDATE_SDK_PATH)
     --max-over-budget N      fail if more than N frames go over budget
     --max-avg-ms X           fail if the average frame work exceeds X ms
+    --lua-only | --c-only    for a folder with main.lua and pdex.elf: run one side only
     --no-profile             skip per-function attribution (faster)
     -q, --quiet              hide the game's console output
 pdsim serve [game]           serve a session over WebSocket for the web UI
@@ -161,7 +194,7 @@ modeled.
 | `crates/pdsim-device` | device state shared by both backends: input, file sandbox, feature recording |
 | `crates/pdsim-lua` | patched Lua 5.4, Playdate dialect preprocessor, `playdate.*` API, hotspot sampling |
 | `crates/pdsim-arm` | `pdex.elf` loader, Cortex-M7 emulation, block costing, the C API |
-| `crates/pdsim-runner` | detects Lua vs C games |
+| `crates/pdsim-runner` | detects Lua, C and hybrid games |
 | `crates/pdsim-session` | a game on its own thread with pacing, for UIs |
 | `crates/pdsim-cli` | `pdsim` headless runner and WebSocket server |
 | `app/` | Tauri v2 desktop app (TypeScript + Vite) |

@@ -20,6 +20,18 @@ pdsim run <GAME> [options]
 - a folder holding `pdex.elf`, or the `pdex.elf` itself (a C game);
 - a `main.lua` file.
 
+**Detection.** A folder with both `main.lua` and `pdex.elf` is a
+**hybrid** game: Lua runs the game and calls the C functions the extension
+registered (see [Hybrid games](architecture.md#hybrid-games-lua--c)). Both
+files must be in the same folder, either the folder you pass or its
+`Source/`. If they are not (for example `pdex.elf` in the game folder and
+`main.lua` in `Source/`), the game runs as Lua and `pdsim` logs a warning
+naming the `pdex.elf` it ignored; earlier versions ran that layout as a C
+game. A path to a `pdex.elf` file always means a C game, and a path to a
+`main.lua` file a Lua game. If the build has no C support (neither the
+`c-games` nor the `thumb` feature), a folder with both files runs as Lua
+only, with a warning. `pdsim serve` and the browser only auto-detect.
+
 Games run from source: PNG images and `.fnt` fonts, not a compiled `.pdx`.
 
 | Option | Default | What it does |
@@ -34,6 +46,8 @@ Games run from source: PNG images and `.fnt` fonts, not a compiled `.pdx`.
 | `--data-dir DIR` | `$TMPDIR/pdsim-data/<game>` | Where the game's saved data lives (`playdate.datastore`, `playdate.file` writes). Reads look here first, then in the game folder. |
 | `--sdk DIR` | `$PLAYDATE_SDK_PATH` | Playdate SDK, for CoreLibs, the system font and (C games) `pd_api.h`. |
 | `--cpu unicorn\|thumb` | `unicorn` if built in, else `thumb` | CPU emulator for C games. `thumb` is the pure-Rust interpreter and needs a build with `--features thumb`, and `unicorn` needs `--features unicorn` (an alias for the default `c-games`); both give byte-identical reports. Asking for a backend this build lacks prints `pdsim: this build has no <name> CPU (rebuild with --features <name>)` and exits 2. |
+| `--lua-only` | off | For a folder with both `main.lua` and `pdex.elf`: run only the Lua side. The C functions are not registered, so calls to them fail as in a plain Lua run. |
+| `--c-only` | off | For a folder with both files: run only the C side and ignore `main.lua`. The two flags exclude each other. |
 | `--no-profile` | off | Skip per-function attribution. Faster; the report has no hotspots. |
 | `--max-over-budget N` | none | Exit 1 if more than `N` frames go over budget. |
 | `--max-avg-ms X` | none | Exit 1 if the average frame work exceeds `X` ms. |
@@ -42,7 +56,9 @@ Games run from source: PNG images and `.fnt` fonts, not a compiled `.pdx`.
 ### Output streams and exit status
 
 - **stdout**: the game's console output (unless `-q`).
-- **stderr**: the game description line, then the summary.
+- **stderr**: the game description line, then the summary. It reads
+  `Lua game <main.lua> (<calibration>)`, `C game <pdex.elf> (...)` or, for a
+  hybrid game, `Hybrid game <main.lua> + <pdex.elf> (...)`.
 - **exit 0**: the run finished and every limit held.
 - **exit 1**: the game failed to load, raised an error (the message and Lua
   traceback are printed, and the report/trace still cover the frames that
@@ -122,7 +138,12 @@ Hotspot names are `function source:line` for Lua (`physics main.lua:46`),
 the ELF symbol for C (`update_particles`), and `[namespace.call]` for time
 spent inside an API call (`[graphics.fillRect]`, `[sprite.update]`). `[gc]`
 is garbage collection; `(toplevel)` is code outside any function.
-Cycles convert to ms at the profile's CPU clock (168 MHz by default:
+In a hybrid game, C functions called from Lua appear as rows nested under the
+calling Lua function (`onInput Game/menu.lua:86;respondToString` in the folded
+stacks), with the `pd->lua` calls they make as `[lua.getArgString]`-style
+leaves. A function called through a value the C code returned with
+`pd->lua->pushFunction` has no Lua prefix. Exit codes are the same as for
+other games. Cycles convert to ms at the profile's CPU clock (168 MHz by default:
 168,000 cycles = 1 ms).
 
 ### Per-frame stats (JSONL)
