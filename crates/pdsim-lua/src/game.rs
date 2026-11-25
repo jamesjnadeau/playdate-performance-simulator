@@ -1,9 +1,9 @@
 //! Running a Lua game frame by frame.
 
 use crate::api;
-use crate::ctx::{Ctx, CtxRef};
-use mlua::{Function, HookTriggers, Lua, Table, Value, VmState};
-use pdsim_core::{CategoryCycles, FrameStats};
+use crate::ctx::{lua_stack, Ctx, CtxRef};
+use mlua::{Function, HookTriggers, Lua, MultiValue, Table, Value, VmState};
+use pdsim_core::{Category, CategoryCycles, FrameStats, LuaValue, Work};
 use pdsim_device::{Game, GameError, InputScript, SharedDevice};
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -28,11 +28,21 @@ impl Default for LuaOptions {
     }
 }
 
+/// A native function callable from Lua: takes the arguments and the current
+/// Lua call stack (function names, outermost first), returns the results.
+pub type NativeFn = Box<dyn FnMut(Vec<LuaValue>, &[String]) -> Result<Vec<LuaValue>, String>>;
+
+/// Calls the native function at an address with arguments.
+pub type CFunctionCaller = Rc<RefCell<dyn FnMut(u32, Vec<LuaValue>) -> Result<Vec<LuaValue>, String>>>;
+
 /// A Playdate Lua game loaded from its source folder.
 pub struct LuaGame {
     lua: Lua,
     ctx: CtxRef,
-    frame_fn: Function,
+    opts: LuaOptions,
+    /// Set once `main.lua` has run.
+    frame_fn: Option<Function>,
+    cfunction_caller: Rc<RefCell<Option<CFunctionCaller>>>,
     main: String,
     /// Cycles spent running main.lua before the first frame.
     pub launch_cycles: CategoryCycles,
@@ -65,6 +75,14 @@ impl LuaGame {
     /// Loads the game whose source folder the device's file system points
     /// at, runs `main.lua`, and returns it ready for its first frame.
     pub fn load(dev: SharedDevice, opts: LuaOptions) -> Result<LuaGame, GameError> {
+        let mut game = LuaGame::create(dev, opts)?;
+        game.run_main()?;
+        Ok(game)
+    }
+
+    /// Creates the Lua VM, the Playdate API and `import`, without running
+    /// `main.lua`, so native functions can be registered first.
+    pub fn create(dev: SharedDevice, opts: LuaOptions) -> Result<LuaGame, GameError> {
         let lua = Lua::new();
         let ctx = Ctx::new(dev.clone(), &lua);
         ctx.profiling.set(opts.profile);
@@ -84,33 +102,75 @@ impl LuaGame {
                 .map_err(gerr)?;
         }
         install_import(&lua, &game_dir, sdk).map_err(gerr)?;
-        if opts.profile {
-            let c = ctx.clone();
-            lua.set_hook(
-                HookTriggers::new().every_nth_instruction(opts.sample_interval.max(1)),
-                move |lua, _| {
-                    c.sync(lua);
-                    Ok(VmState::Continue)
-                },
-            )
-            .map_err(gerr)?;
-        }
-        let import: Function = lua.globals().get("import").map_err(gerr)?;
-        import.call::<()>("main").map_err(gerr)?;
-        ctx.sync(&lua);
-        let launch_cycles = {
-            let mut d = dev.borrow_mut();
-            d.profile = Default::default();
-            d.ledger.take_frame()
-        };
-        let frame_fn: Function = playdate.get("__frame").map_err(gerr)?;
         Ok(LuaGame {
             lua,
             ctx,
-            frame_fn,
+            opts,
+            frame_fn: None,
             main: game_dir.join("main.lua").display().to_string(),
-            launch_cycles,
+            cfunction_caller: Rc::new(RefCell::new(None)),
+            launch_cycles: CategoryCycles::default(),
         })
+    }
+
+    /// Runs `main.lua`, then readies the game for its first frame and records
+    /// the cycles the launch took.
+    pub fn run_main(&mut self) -> Result<(), GameError> {
+        if self.opts.profile {
+            let c = self.ctx.clone();
+            self.lua
+                .set_hook(
+                    HookTriggers::new().every_nth_instruction(self.opts.sample_interval.max(1)),
+                    move |lua, _| {
+                        c.sync(lua);
+                        Ok(VmState::Continue)
+                    },
+                )
+                .map_err(gerr)?;
+        }
+        let import: Function = self.lua.globals().get("import").map_err(gerr)?;
+        import.call::<()>("main").map_err(gerr)?;
+        self.ctx.sync(&self.lua);
+        self.launch_cycles = {
+            let mut d = self.ctx.dev();
+            d.profile = Default::default();
+            d.ledger.take_frame()
+        };
+        let playdate: Table = self.lua.globals().get("playdate").map_err(gerr)?;
+        self.frame_fn = Some(playdate.get("__frame").map_err(gerr)?);
+        Ok(())
+    }
+
+    /// Registers `f` as the global Lua function `name`. Arguments arrive as
+    /// [`LuaValue`]s along with the current Lua call stack (function names as
+    /// in profile stacks); an `Err` becomes a Lua error. The call is charged
+    /// the Lua-to-native call overhead.
+    pub fn add_native(&mut self, name: &str, f: NativeFn) -> Result<(), GameError> {
+        let f = RefCell::new(f);
+        let ctx = self.ctx.clone();
+        let caller = self.cfunction_caller.clone();
+        let label = name.to_string();
+        let func = self
+            .lua
+            .create_function(move |lua, args: MultiValue| {
+                ctx.api(lua, Category::Lua, &label, Work::default());
+                let args = args.iter().map(to_luaval).collect::<Vec<LuaValue>>();
+                let stack = lua_stack(lua);
+                let mut f = f
+                    .try_borrow_mut()
+                    .map_err(|_| mlua::Error::runtime(format!("{label}: re-entered")))?;
+                let rets = f(args, &stack).map_err(mlua::Error::runtime)?;
+                drop(f);
+                from_luavals(lua, &caller, rets)
+            })
+            .map_err(gerr)?;
+        self.lua.globals().set(name, func).map_err(gerr)
+    }
+
+    /// Sets the dispatcher used when Lua calls a `CFunction(addr)` that a
+    /// native function returned.
+    pub fn set_cfunction_caller(&mut self, f: CFunctionCaller) {
+        *self.cfunction_caller.borrow_mut() = Some(f);
     }
 
     /// The Lua state (for tests and tools).
@@ -141,7 +201,10 @@ impl Game for LuaGame {
             return Err(GameError(e));
         }
         self.ctx.dev().begin_frame(script);
-        let r = self.frame_fn.call::<()>(());
+        let Some(frame_fn) = &self.frame_fn else {
+            return Err(GameError("main.lua has not been run".into()));
+        };
+        let r = frame_fn.call::<()>(());
         self.ctx.sync(&self.lua);
         self.collect_dead();
         if let Err(e) = r {
@@ -166,6 +229,61 @@ impl Game for LuaGame {
     fn describe(&self) -> String {
         format!("Lua game {}", self.main)
     }
+}
+
+/// The SDK's `enum LuaType` value for types the C API can't represent.
+fn other_type(v: &Value) -> u32 {
+    match v {
+        Value::Table(_) => 5,
+        Value::Function(_) => 6,
+        Value::Thread(_) => 7,
+        _ => 8,
+    }
+}
+
+fn to_luaval(v: &Value) -> LuaValue {
+    match v {
+        Value::Nil => LuaValue::Nil,
+        Value::Boolean(b) => LuaValue::Bool(*b),
+        Value::Integer(i) => LuaValue::Int(*i as i32),
+        Value::Number(n) => LuaValue::Float(*n as f32),
+        Value::String(s) => LuaValue::Str(s.as_bytes().to_vec()),
+        other => LuaValue::Other(other_type(other)),
+    }
+}
+
+fn from_luavals(
+    lua: &Lua,
+    caller: &Rc<RefCell<Option<CFunctionCaller>>>,
+    vals: Vec<LuaValue>,
+) -> mlua::Result<MultiValue> {
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        out.push(match v {
+            LuaValue::Nil => Value::Nil,
+            LuaValue::Bool(b) => Value::Boolean(b),
+            LuaValue::Int(i) => Value::Integer(i.into()),
+            LuaValue::Float(f) => Value::Number(f.into()),
+            LuaValue::Str(s) => Value::String(lua.create_string(&s)?),
+            LuaValue::CFunction(addr) => {
+                let caller = caller.clone();
+                Value::Function(lua.create_function(move |lua, args: MultiValue| {
+                    let Some(c) = caller.borrow().clone() else {
+                        return Err(mlua::Error::runtime("no native function caller set"));
+                    };
+                    let args = args.iter().map(to_luaval).collect();
+                    let rets = (c.borrow_mut())(addr, args).map_err(mlua::Error::runtime)?;
+                    from_luavals(lua, &caller, rets)
+                })?)
+            }
+            LuaValue::Other(t) => {
+                return Err(mlua::Error::runtime(format!(
+                    "cannot return Lua type {t} from a native function"
+                )))
+            }
+        });
+    }
+    Ok(MultiValue::from_iter(out))
 }
 
 /// Installs the global `import`: game files first (relative to the importing

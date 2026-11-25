@@ -12,4 +12,4 @@ pub mod game;
 pub mod preprocess;
 pub mod vm;
 
-pub use game::{source_dir, LuaGame, LuaOptions};
+pub use game::{source_dir, CFunctionCaller, LuaGame, LuaOptions, NativeFn};
