@@ -70,6 +70,14 @@ struct RunArgs {
     /// an error (exit 2) even for Lua games.
     #[arg(long, value_parser = ["unicorn", "thumb"])]
     cpu: Option<String>,
+    /// For a folder with both main.lua and pdex.elf: run only the Lua side
+    /// (C functions are not registered). Default: run them as a hybrid game.
+    #[arg(long, conflicts_with = "c_only")]
+    lua_only: bool,
+    /// For a folder with both main.lua and pdex.elf: run only the C side
+    /// (main.lua is ignored).
+    #[arg(long)]
+    c_only: bool,
     /// Skip per-function attribution (faster).
     #[arg(long)]
     no_profile: bool,
@@ -114,6 +122,13 @@ fn run(a: RunArgs) -> Result<()> {
         data_dir: a.data_dir.clone(),
         sdk: a.sdk.clone().or_else(pdsim_device::Device::sdk_from_env),
         profile: !a.no_profile,
+        force: if a.lua_only {
+            Some(pdsim_runner::Force::Lua)
+        } else if a.c_only {
+            Some(pdsim_runner::Force::C)
+        } else {
+            None
+        },
         ..Default::default()
     };
     if let Some(name) = &a.cpu {
