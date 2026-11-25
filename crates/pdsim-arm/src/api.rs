@@ -1249,7 +1249,8 @@ fn lua(cpu: &mut dyn Cpu<ArmState>, st: &mut ArmState, name: &str, a: &[Arg]) ->
             })
         }
         "argIsNil" => Ret::I((arg(st, 0) == LuaValue::Nil) as u32),
-        "getArgBool" => Ret::I(matches!(arg(st, 0), LuaValue::Bool(true)) as u32),
+        // Lua truthiness, as in the SDK: only nil and false are 0.
+        "getArgBool" => Ret::I(!matches!(arg(st, 0), LuaValue::Nil | LuaValue::Bool(false)) as u32),
         "getArgInt" => Ret::I(match arg(st, 0) {
             LuaValue::Int(i) => i as u32,
             LuaValue::Float(f) => f as i32 as u32,
@@ -1262,6 +1263,7 @@ fn lua(cpu: &mut dyn Cpu<ArmState>, st: &mut ArmState, name: &str, a: &[Arg]) ->
         }),
         "getArgString" | "getArgBytes" => {
             let bytes_call = member == "getArgBytes";
+            // Anything but a string (numbers included) reads as NULL.
             let LuaValue::Str(s) = arg(st, 0) else {
                 if bytes_call {
                     cpu.w32(ru(a, 1), 0);

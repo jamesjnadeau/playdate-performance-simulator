@@ -71,6 +71,56 @@ static int c_spin(lua_State* L)
 	return 0;
 }
 
+// c_bools(...) -> getArgBool of each argument
+static int c_bools(lua_State* L)
+{
+	(void)L;
+	int n = pd->lua->getArgCount();
+	for (int i = 1; i <= n; i++) {
+		pd->lua->pushInt(pd->lua->getArgBool(i));
+	}
+	return n;
+}
+
+// c_nils(...) -> argIsNil of each argument
+static int c_nils(lua_State* L)
+{
+	(void)L;
+	int n = pd->lua->getArgCount();
+	for (int i = 1; i <= n; i++) {
+		pd->lua->pushInt(pd->lua->argIsNil(i));
+	}
+	return n;
+}
+
+// c_float(x) -> x * 2 + 0.25
+static int c_float(lua_State* L)
+{
+	(void)L;
+	pd->lua->pushFloat(pd->lua->getArgFloat(1) * 2.0f + 0.25f);
+	return 1;
+}
+
+// c_misc() -> true, false, nil, "str", c_echo_int
+static int c_misc(lua_State* L)
+{
+	(void)L;
+	pd->lua->pushBool(1);
+	pd->lua->pushBool(0);
+	pd->lua->pushNil();
+	pd->lua->pushString("str");
+	pd->lua->pushFunction(c_echo_int);
+	return 5;
+}
+
+// c_start() uses another unsupported member
+static int c_start(lua_State* L)
+{
+	(void)L;
+	pd->lua->start();
+	return 0;
+}
+
 static int noop_update(void* ud)
 {
 	(void)ud;
@@ -94,6 +144,11 @@ int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg)
 		pd->lua->addFunction(c_push_many, "c_push_many", &err);
 		pd->lua->addFunction(c_bad, "c_bad", &err);
 		pd->lua->addFunction(c_spin, "c_spin", &err);
+		pd->lua->addFunction(c_bools, "c_bools", &err);
+		pd->lua->addFunction(c_nils, "c_nils", &err);
+		pd->lua->addFunction(c_float, "c_float", &err);
+		pd->lua->addFunction(c_misc, "c_misc", &err);
+		pd->lua->addFunction(c_start, "c_start", &err);
 	}
 	return 0;
 }

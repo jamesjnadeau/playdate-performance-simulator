@@ -116,7 +116,12 @@ fn add_function_registers_names_in_order() {
             "c_types",
             "c_push_many",
             "c_bad",
-            "c_spin"
+            "c_spin",
+            "c_bools",
+            "c_nils",
+            "c_float",
+            "c_misc",
+            "c_start"
         ]
     );
 }
@@ -214,6 +219,72 @@ fn unsupported_member_stops_the_game_by_name() {
     r.unwrap();
     let e = call(&mut g, "c_bad", vec![]).unwrap_err();
     assert!(e.contains("registerClass") && e.contains("not supported"), "{e}");
+}
+
+#[test]
+fn arg_bool_is_lua_truthiness() {
+    let Some((mut g, r)) = load(true) else { return };
+    r.unwrap();
+    let args = vec![
+        LuaValue::Nil,
+        LuaValue::Bool(false),
+        LuaValue::Bool(true),
+        LuaValue::Int(0),
+        LuaValue::Str(vec![]),
+        LuaValue::Other(lua_type("kTypeTable")),
+    ];
+    let want = [0, 0, 1, 1, 1, 1].map(LuaValue::Int);
+    assert_eq!(call(&mut g, "c_bools", args).unwrap(), want);
+}
+
+#[test]
+fn arg_is_nil_reports_nil_only() {
+    let Some((mut g, r)) = load(true) else { return };
+    r.unwrap();
+    let args = vec![LuaValue::Nil, LuaValue::Bool(false), LuaValue::Int(0)];
+    let want = [1, 0, 0].map(LuaValue::Int);
+    assert_eq!(call(&mut g, "c_nils", args).unwrap(), want);
+}
+
+#[test]
+fn floats_round_trip_through_the_vfp_registers() {
+    let Some((mut g, r)) = load(true) else { return };
+    r.unwrap();
+    assert_eq!(
+        call(&mut g, "c_float", vec![LuaValue::Float(1.5)]).unwrap(),
+        [LuaValue::Float(3.25)]
+    );
+    // An integer argument reads as a float; a missing one as 0.
+    assert_eq!(
+        call(&mut g, "c_float", vec![LuaValue::Int(3)]).unwrap(),
+        [LuaValue::Float(6.25)]
+    );
+    assert_eq!(call(&mut g, "c_float", vec![]).unwrap(), [LuaValue::Float(0.25)]);
+}
+
+#[test]
+fn push_bool_nil_string_and_function() {
+    let Some((mut g, r)) = load(true) else { return };
+    r.unwrap();
+    let echo = addr(&mut g, "c_echo_int");
+    assert_eq!(
+        call(&mut g, "c_misc", vec![]).unwrap(),
+        [
+            LuaValue::Bool(true),
+            LuaValue::Bool(false),
+            LuaValue::Nil,
+            LuaValue::Str(b"str".to_vec()),
+            LuaValue::CFunction(echo),
+        ]
+    );
+}
+
+#[test]
+fn another_unsupported_member_is_named_too() {
+    let Some((mut g, r)) = load(true) else { return };
+    r.unwrap();
+    let e = call(&mut g, "c_start", vec![]).unwrap_err();
+    assert!(e.contains("pd->lua->start is not supported"), "{e}");
 }
 
 #[test]
