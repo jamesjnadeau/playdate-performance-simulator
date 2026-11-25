@@ -272,7 +272,11 @@ fn from_luavals(
                         return Err(mlua::Error::runtime("no native function caller set"));
                     };
                     let args = args.iter().map(to_luaval).collect();
-                    let rets = (c.borrow_mut())(addr, args).map_err(mlua::Error::runtime)?;
+                    let mut c = c
+                        .try_borrow_mut()
+                        .map_err(|_| mlua::Error::runtime("native function caller re-entered"))?;
+                    let rets = c(addr, args).map_err(mlua::Error::runtime)?;
+                    drop(c);
                     from_luavals(lua, &caller, rets)
                 })?)
             }

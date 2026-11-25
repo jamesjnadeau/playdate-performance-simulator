@@ -167,3 +167,32 @@ fn create_does_not_run_main() {
     g.run_main().unwrap();
     assert_eq!(global_i64(&g, "ran"), Some(1));
 }
+
+#[test]
+fn reentered_cfunction_is_a_lua_error_not_a_panic() {
+    let t = TempGame::new(
+        "reenter",
+        "f = mk()\n\
+         function inner() inner_ok, inner_msg = pcall(f); inner_msg = tostring(inner_msg) end\n\
+         f()\n\
+         function playdate.update() end\n",
+    );
+    let mut g = t.create();
+    g.add_native("mk", Box::new(|_, _| Ok(vec![LuaValue::CFunction(1)])))
+        .unwrap();
+    let lua = g.lua().clone();
+    g.set_cfunction_caller(Rc::new(RefCell::new(move |_: u32, _: Vec<LuaValue>| {
+        // Like ARM code calling back into Lua, which calls the CFunction again.
+        lua.globals()
+            .get::<mlua::Function>("inner")
+            .unwrap()
+            .call::<()>(())
+            .map_err(|e| e.to_string())?;
+        Ok(vec![])
+    })));
+    g.run_main().unwrap();
+    let ok: bool = g.lua().globals().get("inner_ok").unwrap();
+    let msg: String = g.lua().globals().get("inner_msg").unwrap();
+    assert!(!ok);
+    assert!(msg.contains("re-entered"), "{msg}");
+}
